@@ -1,175 +1,159 @@
-"""Static analyzer for Luarmor whitelist-client files.
-
-Classifies a Lua/Luau file against the Luarmor client signatures documented in
-docs/LUARMOR_NOTES.md (section 9), splits loader boilerplate from the visible
-payload, and reports session-opaque constant sites (v84[N]) plus IOCs. No
-sandbox dependency -- this runs purely on the file text.
-"""
 import json
 import re
 from pathlib import Path
 
-# --- section 9 detection signatures -----------------------------------------
-SIG_HOST = re.compile(r"luarmor\.net|Luarmor", re.IGNORECASE)
-SIG_RUNTIME = re.compile(r"\bluraph_runtime1\s*\(")
-SIG_TUTSTATE = re.compile(r"GetTutorialState\(\s*\"nil\s+nil\s+")
-SIG_ENV_MARKER = re.compile(r"getfenv\(\)\s*\[\s*tbl\w+\s*\]\s*=")
-SIG_ERRLOG = re.compile(r"writefile\(\s*\"luarmor-error-log\.txt\"")
-SIG_AUTH_HOST = re.compile(r"[a-z]{1,3}\d-roblox-auth\.luarmor\.net")
-SIG_BOOTSTRAP = re.compile(r"ce_like_loadstring_fn")
-SIG_KICK = re.compile(r"Kick\(\s*\"\[Luarmor\]")
-
-ALL_SIGS = [
-    ("host_or_name", SIG_HOST),
-    ("luraph_runtime1_call", SIG_RUNTIME),
-    ("tutorial_state_fingerprint", SIG_TUTSTATE),
-    ("table_keyed_env_marker", SIG_ENV_MARKER),
-    ("error_log_writefile", SIG_ERRLOG),
-    ("auth_host_literal", SIG_AUTH_HOST),
-    ("bootstrap_gate", SIG_BOOTSTRAP),
-    ("kick_prefix", SIG_KICK),
+SIGS = [
+    ("host_or_name", re.compile(r"luarmor\.net|Luarmor", re.I)),
+    ("luraph_runtime1_call", re.compile(r"\bluraph_runtime1\s*\(")),
+    ("tutorial_state_fingerprint", re.compile(r"GetTutorialState\(\s*\"nil\s+nil\s+")),
+    ("table_keyed_env_marker", re.compile(r"getfenv\(\)\s*\[\s*tbl\w+\s*\]\s*=")),
+    ("error_log_writefile", re.compile(r"writefile\(\s*\"luarmor-error-log\.txt\"")),
+    ("auth_host_literal", re.compile(r"[a-z]{1,3}\d-roblox-auth\.luarmor\.net")),
+    ("bootstrap_gate", re.compile(r"ce_like_loadstring_fn")),
+    ("kick_prefix", re.compile(r"Kick\(\s*\"\[Luarmor\]")),
 ]
 
-# --- split markers -----------------------------------------------------------
-PAYLOAD_DECL = re.compile(r"^\s*local ((?:[A-Za-z_]\w*,\s*){8,}[A-Za-z_]\w*)\s*$", re.M)
-VM_CALL = re.compile(r"luraph_runtime1\s*\(")
-CONST_TABLE = re.compile(r"\bv84\s*\[\s*(\d+)\s*\]")
-GETGENV = re.compile(r"getgenv\(\)\s*\.\s*(\w+)")
-IOC_WEBHOOK = re.compile(r"https?://[^\s\"']+(?:workers\.dev|discord(?:app)?\.com/api/webhooks|webhook\.site)[^\s\"']*")
-IOC_KICKMSG = re.compile(r"Kick\(\s*\"([^\"]{8,120})\"")
-AUTH_ROUTE = re.compile(r"/auth/(init|start|heartbeat)")
+DECL = re.compile(r"^\s*local ((?:[A-Za-z_]\w*,\s*){8,}[A-Za-z_]\w*)\s*$", re.M)
+A = re.compile(r"luraph_runtime1\s*\(")
+B = re.compile(r"\bv84\s*\[\s*(\d+)\s*\]")
+GG = re.compile(r"getgenv\(\)\s*\.\s*(\w+)")
+HOOK = re.compile(
+    r"https?://[^\s\"']+(?:workers\.dev|discord(?:app)?\.com/api/webhooks|webhook\.site)[^\s\"']*"
+)
+KICK = re.compile(r"Kick\(\s*\"([^\"]{8,120})\"")
+ROUTE = re.compile(r"/auth/(init|start|heartbeat)")
 
 
-def line_of(source, offset):
-    return source.count("\n", 0, offset) + 1
+def ln(s, pos):
+    return s.count("\n", 0, pos) + 1
 
 
-def detect(source):
-    """Return (hits, confidence). Any 2 signatures => Luarmor client."""
-    hits = [name for name, rx in ALL_SIGS if rx.search(source)]
+def check(s):
+    hits = [name for name, rx in SIGS if rx.search(s)]
     n = len(hits)
     if n >= 4:
-        conf = 1.0
+        score = 1.0
     elif n >= 2:
-        conf = 0.9
+        score = 0.9
     elif n == 1:
-        conf = 0.5
+        score = 0.5
     else:
-        conf = 0.0
-    return hits, conf
+        score = 0.0
+    return hits, score
 
 
-def find_payload_start(source):
-    """Locate the payload closure: last big ``local`` decl before the VM call,
-    or the first getgenv() after the VM call as a fallback marker."""
-    vm = VM_CALL.search(source)
-    if not vm:
+def find_start(s):
+    a = A.search(s)
+    if not a:
         return None
-    best = None
-    for m in PAYLOAD_DECL.finditer(source):
-        if m.start() < vm.start():
-            best = m
-        else:
+    last = None
+    for m in DECL.finditer(s):
+        if m.start() >= a.start():
             break
-    if best:
-        return best.start()
-    gg = GETGENV.search(source, vm.end())
-    return gg.start() if gg else None
+        last = m
+    if last:
+        return last.start()
+    g = GG.search(s, a.end())
+    return g.start() if g else None
 
 
-def analyze(path):
+def scan(path):
     path = Path(path)
-    source = path.read_text(encoding="utf-8", errors="replace")
-    hits, conf = detect(source)
-    report = {
+    s = path.read_text(encoding="utf-8", errors="replace")
+    hits, score = check(s)
+    r = {
         "file": str(path),
-        "bytes": len(source.encode("utf-8", errors="replace")),
-        "lines": source.count("\n") + 1,
-        "luarmor_client": conf >= 0.9,
-        "confidence": conf,
+        "bytes": len(s.encode("utf-8", errors="replace")),
+        "lines": s.count("\n") + 1,
+        "luarmor_client": score >= 0.9,
+        "confidence": score,
         "signature_hits": hits,
     }
-    if conf < 0.9:
-        return report
+    if score < 0.9:
+        return r
 
-    pstart = find_payload_start(source)
-    report["payload_start_line"] = line_of(source, pstart) if pstart is not None else None
-    report["loader_lines"] = (report["payload_start_line"] or 1) - 1
+    start = find_start(s)
+    r["payload_start_line"] = ln(s, start) if start is not None else None
+    r["loader_lines"] = (r["payload_start_line"] or 1) - 1
 
-    vm = VM_CALL.search(source)
-    report["embedded_vm_stage"] = {
-        "present": vm is not None,
-        "line": line_of(source, vm.start()) if vm else None,
-    }
-    if vm:
-        blob = re.search(r"buffer\.fromstring\(\s*[\"']", source[vm.start():vm.start() + 20000])
-        report["embedded_vm_stage"]["constants_blob"] = bool(blob)
-        window = source[max(0, vm.start() - 2000):vm.start() + 400]
-        report["embedded_vm_stage"]["seed_table_present"] = bool(
-            re.search(r"\[\d+\]\s*=\s*\d+", window))
+    a = A.search(s)
+    st = {"present": a is not None, "line": ln(s, a.start()) if a else None}
+    if a:
+        st["constants_blob"] = bool(
+            re.search(r"buffer\.fromstring\(\s*[\"']", s[a.start():a.start() + 20000])
+        )
+        chunk = s[max(0, a.start() - 2000):a.start() + 400]
+        st["seed_table_present"] = bool(re.search(r"\[\d+\]\s*=\s*\d+", chunk))
+    r["embedded_vm_stage"] = st
 
-    sites = sorted({int(m.group(1)) for m in CONST_TABLE.finditer(source)})
-    report["opaque_constant_sites"] = {"count": len(sites), "indexes": sites[:60]}
-    report["getgenv_globals"] = sorted({m.group(1) for m in GETGENV.finditer(source)})
-    report["auth_routes"] = sorted({m.group(0) for m in AUTH_ROUTE.finditer(source)})
+    idx = sorted({int(m.group(1)) for m in B.finditer(s)})
+    r["opaque_constant_sites"] = {"count": len(idx), "indexes": idx[:60]}
+    r["getgenv_globals"] = sorted({m.group(1) for m in GG.finditer(s)})
+    r["auth_routes"] = sorted({m.group(0) for m in ROUTE.finditer(s)})
 
-    iocs = []
-    for m in IOC_WEBHOOK.finditer(source):
+    bad = []
+    for m in HOOK.finditer(s):
         url = m.group(0)
-        host = re.match(r"https?://[^/]+", url)
-        iocs.append({"kind": "webhook_url", "host": host.group(0) if host else url,
-                     "path_len": len(url)})
-    for m in IOC_KICKMSG.finditer(source):
-        iocs.append({"kind": "kick_message", "value": m.group(1)[:100]})
-    report["iocs"] = iocs
+        h = re.match(r"https?://[^/]+", url)
+        bad.append({
+            "kind": "webhook_url",
+            "host": h.group(0) if h else url,
+            "path_len": len(url),
+        })
+    for m in KICK.finditer(s):
+        bad.append({"kind": "kick_message", "value": m.group(1)[:100]})
+    r["iocs"] = bad
 
-    stages = {}
-    if vm:
-        stages["loader_fingerprint_auth"] = [1, line_of(source, vm.start())]
-        stages["payload"] = [line_of(source, pstart) if pstart else line_of(source, vm.end()),
-                             report["lines"]]
-    report["stage_map"] = stages
-    return report
-
-
-def split_payload(path, outdir, report):
-    path, outdir = Path(path), Path(outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
-    text = path.read_text(encoding="utf-8", errors="replace")
-    pl = report.get("payload_start_line")
-    if pl:
-        lines = text.splitlines(keepends=True)
-        (outdir / "loader.lua").write_text("".join(lines[: pl - 1]), encoding="utf-8")
-        (outdir / "payload.lua").write_text("".join(lines[pl - 1:]), encoding="utf-8")
-        (outdir / "opaque.json").write_text(
-            json.dumps(report.get("opaque_constant_sites", {}), indent=2), encoding="utf-8")
-    return outdir
+    if a:
+        r["stage_map"] = {
+            "loader_fingerprint_auth": [1, ln(s, a.start())],
+            "payload": [
+                ln(s, start) if start else ln(s, a.end()),
+                r["lines"],
+            ],
+        }
+    else:
+        r["stage_map"] = {}
+    return r
 
 
-def format_report(report):
-    """Human-readable one-screen summary of an analyze() report."""
-    lines = []
-    verdict = "LUARMOR CLIENT" if report["luarmor_client"] else "not luarmor"
-    lines.append("verdict: %s (confidence %.2f)" % (verdict, report["confidence"]))
-    lines.append("file:    %s  (%d bytes, %d lines)"
-                 % (report["file"], report["bytes"], report["lines"]))
-    lines.append("signs:   %s" % (", ".join(report["signature_hits"]) or "-"))
-    if report["luarmor_client"]:
-        ps = report.get("payload_start_line")
-        lines.append("split:   loader 1..%s, payload %s..%s"
-                     % ((ps or 1) - 1, ps, report["lines"]))
-        vm = report.get("embedded_vm_stage", {})
-        lines.append("vm:      embedded Luraph stage @ line %s (blob=%s, seeds=%s)"
-                     % (vm.get("line"), vm.get("constants_blob"), vm.get("seed_table_present")))
-        oc = report.get("opaque_constant_sites", {})
-        lines.append("opaque:  %s session-bound v84[...] sites (first: %s)"
-                     % (oc.get("count"), oc.get("indexes", [])[:10]))
-        lines.append("globals: %s" % (", ".join(report.get("getgenv_globals", [])) or "-"))
-        lines.append("auth:    %s" % (", ".join(report.get("auth_routes", [])) or "-"))
-        for ioc in report.get("iocs", []):
-            if ioc["kind"] == "webhook_url":
-                lines.append("ioc:     webhook -> %s/... (len %d)"
-                             % (ioc["host"], ioc["path_len"]))
-            else:
-                lines.append("ioc:     kick msg: %s" % ioc["value"])
-    return "\n".join(lines)
+def split(path, out, r):
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    n = r.get("payload_start_line")
+    if n:
+        rows = text.splitlines(keepends=True)
+        (out / "loader.lua").write_text("".join(rows[:n - 1]), encoding="utf-8")
+        (out / "payload.lua").write_text("".join(rows[n - 1:]), encoding="utf-8")
+        (out / "opaque.json").write_text(
+            json.dumps(r.get("opaque_constant_sites", {}), indent=2), encoding="utf-8"
+        )
+    return out
+
+
+def show(r):
+    o = []
+    v = "LUARMOR CLIENT" if r["luarmor_client"] else "not luarmor"
+    o.append("verdict: %s (confidence %.2f)" % (v, r["confidence"]))
+    o.append("file:    %s  (%d bytes, %d lines)" % (r["file"], r["bytes"], r["lines"]))
+    o.append("signs:   %s" % (", ".join(r["signature_hits"]) or "-"))
+    if not r["luarmor_client"]:
+        return "\n".join(o)
+
+    n = r.get("payload_start_line")
+    o.append("split:   loader 1..%s, payload %s..%s" % ((n or 1) - 1, n, r["lines"]))
+    st = r.get("embedded_vm_stage", {})
+    o.append("vm:      embedded Luraph stage @ line %s (blob=%s, seeds=%s)"
+             % (st.get("line"), st.get("constants_blob"), st.get("seed_table_present")))
+    c = r.get("opaque_constant_sites", {})
+    o.append("opaque:  %s session-bound v84[...] sites (first: %s)"
+             % (c.get("count"), c.get("indexes", [])[:10]))
+    o.append("globals: %s" % (", ".join(r.get("getgenv_globals", [])) or "-"))
+    o.append("auth:    %s" % (", ".join(r.get("auth_routes", [])) or "-"))
+    for i in r.get("iocs", []):
+        if i["kind"] == "webhook_url":
+            o.append("ioc:     webhook -> %s/... (len %d)" % (i["host"], i["path_len"]))
+        else:
+            o.append("ioc:     kick msg: %s" % i["value"])
+    return "\n".join(o)
